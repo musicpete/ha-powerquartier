@@ -375,6 +375,16 @@ def _iso_param(dt: datetime) -> str:
     return quote(json.dumps(s))
 
 
+_NEXT_REDIRECT = re.compile(r'NEXT_REDIRECT;(?:push|replace);([^;"]+);\d{3};')
+MAX_PAGE_REDIRECTS = 2
+
+
+def _rsc_redirect_target(text: str) -> str | None:
+    """Target of a redirect the RSC payload asks for, or None."""
+    m = _NEXT_REDIRECT.search(text)
+    return m.group(1) if m else None
+
+
 def _hop(resp: aiohttp.ClientResponse) -> dict[str, Any]:
     """One request of a redirect chain for diagnostics: path, status and the
     routing headers the portal sets (paths only, no query strings)."""
@@ -592,10 +602,26 @@ class PowerquartierClient:
             # requests); where we end up tells what happened.
             resp, final_path, text = await self._get_with_retry(sess, path_query)
             requested_path = path_query.split("?", 1)[0]
+            # A page can also redirect inside the RSC payload (Next.js
+            # NEXT_REDIRECT digest), e.g. the dashboard to its own URL with
+            # ?communityId=...; follow those like the browser does.
+            target = _rsc_redirect_target(text)
+            for _ in range(MAX_PAGE_REDIRECTS):
+                if target is None or "/auth/signin" in target:
+                    break
+                nxt = self._base.join(URL(path_query)).join(URL(target))
+                if nxt.host != self._base.host:
+                    break
+                path_query = nxt.raw_path_qs
+                self.diagnostics["page_redirects"] = self.diagnostics.get("page_redirects", 0) + 1
+                resp, final_path, text = await self._get_with_retry(sess, path_query)
+                target = _rsc_redirect_target(text)
             # Only landing on the sign-in page means the session is gone; the
-            # selection page just means no profile is chosen yet.
+            # selection page just means no profile is chosen yet. The page
+            # itself may mention /auth/signin (logout target), which is no
+            # redirect.
             bounced = "/auth/signin" in final_path or (
-                "NEXT_REDIRECT" in text and "/auth/signin" in text
+                target is not None and "/auth/signin" in target
             )
             if (
                 not bounced

@@ -269,3 +269,21 @@ async def test_browser_like_user_agent(portal):
         await client.async_get_tariff_and_ampel()
     finally:
         await session.close()
+
+
+async def test_redirect_inside_payload_is_followed_not_a_bounce(portal):
+    """A NEXT_REDIRECT to the page's own URL plus a logout link to /auth/signin
+    is not a rejected session: the redirect is followed."""
+    from custom_components.powerquartier import api
+
+    portal.dashboard_redirect = True
+    client, session = await _client(portal)
+    try:
+        await client.async_get_tariff_and_ampel()
+        async with client._lock:
+            text = await client._rsc("/de-AT")  # without communityId
+        assert api.parse_ampel(text)
+        assert client.diagnostics["session_rejections"] == 0
+        assert client.diagnostics["page_redirects"] >= 1
+    finally:
+        await session.close()

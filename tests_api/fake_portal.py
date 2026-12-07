@@ -88,7 +88,8 @@ class FakePortal:
         # Portal changes the client must survive:
         self.reject_pages = False  # pages bounce every session to sign-in
         self.require_app_cookie = False  # login answers 422 + redirect that sets an app cookie
-        self.reject_bots = False  # pages bounce requests whose User-Agent is not browser-like
+        self.reject_bots = False
+        self.dashboard_redirect = False  # dashboard redirects inside the RSC payload  # pages bounce requests whose User-Agent is not browser-like
         self.action_override: str | None = None
         self.sessions: set[str] = set()
         self.day_requests: list[tuple[str, datetime, datetime]] = []
@@ -262,6 +263,15 @@ class FakePortal:
             return self._redirect()
         if self._selected(request) is None:
             return web.Response(status=307, headers={"Location": "/de-AT/auth/select"})
+        if self.dashboard_redirect and request.query.get("communityId") != COMMUNITY:
+            # Like the real portal since 12/2026: the dashboard answers 200 and
+            # asks for its canonical URL inside the payload; the page also
+            # names the sign-in page as logout target.
+            lines = _shell_lines() + [
+                '4d:{"postLogoutRedirect":"/auth/signin"}',
+                '1d:E{"digest":"NEXT_REDIRECT;replace;?communityId=' + COMMUNITY + ';307;"}',
+            ]
+            return web.Response(text="\n".join(lines), content_type="text/x-component")
         assert request.query.get("communityId") == COMMUNITY
         now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
         now = now - timedelta(minutes=now.minute % 15)

@@ -3,6 +3,17 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.12] – 2026-12-07
+
+### Fixed
+- Stromampel/tariff refresh failed since the portal update of 7 Dec 2026
+  with "Session rejected by portal". Cause: the dashboard now answers with a
+  redirect inside the page data (Next.js `NEXT_REDIRECT` to its own URL with
+  `?communityId=`) and the page mentions `/auth/signin` as logout target;
+  together that was mistaken for a rejected session. Such redirects are now
+  followed, and only a redirect *to* the sign-in page counts as rejected.
+  Found with the login diagnostics added in 0.1.11.
+
 ## [0.1.11] – 2026-12-07
 
 ### Fixed
