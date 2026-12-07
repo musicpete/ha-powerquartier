@@ -23,6 +23,7 @@ from custom_components.powerquartier.api import (
     AmpelSlot,
     DayEnergy,
     PowerquartierAuthError,
+    PowerquartierSessionError,
     PriceSpec,
     Profile,
     Tariff,
@@ -38,8 +39,11 @@ PROFILES = [
 
 
 class FakeClient:
-    def __init__(self, empty_days=(), password_ok=True, fail_times=0):
+    def __init__(self, empty_days=(), password_ok=True, fail_times=0, ampel_error=None):
         self.empty_days = set(empty_days)
+        self.ampel_error = ampel_error
+        self.diagnostics = {"logins": 1, "session_rejections": 0, "recoveries": 0,
+                            "last_login": {"result": "ok"}, "last_rejection": None}
         self.password_ok = password_ok
         self.fail_times = fail_times
         self.calls = []
@@ -70,6 +74,8 @@ class FakeClient:
         return out
 
     async def async_get_tariff_and_ampel(self):
+        if self.ampel_error:
+            raise self.ampel_error
         now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
         now -= timedelta(minutes=now.minute % 15)
         slots = [
@@ -182,6 +188,7 @@ async def test_sensors_and_service(recorder_mock, enable_custom_integrations, ha
         "sensor.powerquartier_profil_a_letzter_datentag", "sensor.powerquartier_stromampel"]
     ampel = next(s for e, s in states.items() if "stromampel" in e)
     assert ampel.state == "gemeinschaft"
+    assert ampel.attributes["anmeldung"]["abgewiesene_sitzungen"] == 0
     # whole upcoming horizon (2 days in the fake), share still over 24 h
     assert len(ampel.attributes["forecast"]) == 192
     assert ampel.attributes["anteil_gemeinschaft_naechste_24h_pct"] == 4
@@ -341,3 +348,40 @@ async def test_last_day_survives_restart(hass):
     assert st.last_day_kwh == {"netz": 1.5}
     importer._save()
     assert store.data["last"][slug]["day"] == "2000-01-31"
+
+
+async def test_rejected_session_retries_instead_of_reauth(recorder_mock, enable_custom_integrations, hass):
+    """The portal accepts the password but rejects the session: no reauth, setup is retried."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="user@example.com",
+        data={CONF_EMAIL: "user@example.com", CONF_PASSWORD: "y",
+              CONF_PROFILES: [{"account_id": "id-a", "name": "Profil-A"}]},
+    )
+    entry.add_to_hass(hass)
+    fake = FakeClient(ampel_error=PowerquartierSessionError("Session rejected by portal"))
+    with patch("custom_components.powerquartier.make_client", return_value=fake):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+    assert not [f for f in hass.config_entries.flow.async_progress() if f["context"].get("source") == "reauth"]
+
+    from custom_components.powerquartier.diagnostics import async_get_config_entry_diagnostics
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag["login"]["last_login"]["result"] == "ok"
+    assert "user@example.com" not in repr(diag)
+
+
+async def test_wrong_password_still_asks_for_reauth(recorder_mock, enable_custom_integrations, hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="user@example.com",
+        data={CONF_EMAIL: "user@example.com", CONF_PASSWORD: "y",
+              CONF_PROFILES: [{"account_id": "id-a", "name": "Profil-A"}]},
+    )
+    entry.add_to_hass(hass)
+    fake = FakeClient(ampel_error=PowerquartierAuthError("The provided credentials are invalid."))
+    with patch("custom_components.powerquartier.make_client", return_value=fake):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
+    assert [f for f in hass.config_entries.flow.async_progress() if f["context"].get("source") == "reauth"]

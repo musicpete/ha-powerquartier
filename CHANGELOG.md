@@ -3,6 +3,30 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.11] – 2026-12-07
+
+### Fixed
+- If the portal accepts the password but sends the fresh session straight
+  back to the sign-in page, this no longer counts as a wrong password. The
+  integration no longer stops and asks you to log in again; it treats it as a
+  temporary portal problem and retries (Stromampel on the next refresh, setup
+  and import on their usual retries). Only a rejected password still asks you
+  to re-enter it.
+- After the login form, the client follows the portal's browser redirect
+  (`redirect_browser_to`) on the portal's own host, as a browser does.
+- Requests carry a browser-like User-Agent that names the integration
+  instead of aiohttp's default; the portal's middleware evaluates it.
+
+### Added
+- One more login after a short pause before giving up on a rejected session.
+- Login health on the Stromampel sensor (attribute `anmeldung`: logins,
+  rejected sessions, recoveries, last rejection) and the integration's
+  diagnostics: per login the HTTP status, the redirect followed, the session
+  state (`whoami`), cookie names; per rejection the page and its redirect
+  chain with the portal's routing headers (`location`, `x-middleware-rewrite`,
+  `x-exnaton-pathname`). Paths, status codes and cookie names only, no values or personal data.
+  A rejected session is also logged as a warning with these details.
+
 ## [0.1.10] – 2026-11-19
 
 ### Added

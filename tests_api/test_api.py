@@ -12,6 +12,8 @@ from aiohttp.test_utils import TestServer
 from custom_components.powerquartier.api import (
     PowerquartierAuthError,
     PowerquartierClient,
+    PowerquartierCredentialsError,
+    PowerquartierSessionError,
     PowerquartierError,
     Profile,
     profile_slug,
@@ -197,3 +199,73 @@ async def test_password_only_sent_to_portal_host(portal):
     async with session:
         with pytest.raises(PowerquartierError, match="unexpected host"):
             await client.login()
+
+
+async def test_wrong_password_is_a_credentials_error(portal):
+    client, session = await _client(portal, password="wrong-test-password")  # pragma: allowlist secret
+    try:
+        with pytest.raises(PowerquartierCredentialsError):
+            await client.async_get_profiles()
+        assert client.diagnostics["last_login"]["result"] == "credentials rejected"
+    finally:
+        await session.close()
+
+
+async def test_login_redirect_is_followed(portal):
+    """The portal may need the browser redirect after login to set its own cookie."""
+    portal.require_app_cookie = True
+    client, session = await _client(portal)
+    try:
+        profiles = await client.async_get_profiles()
+        assert len(profiles) == len(ACCOUNTS)
+        login = client.diagnostics["last_login"]
+        assert login["status"] == 422 and login["result"] == "ok"
+        assert login["next"][0]["path"] == "/de-AT/auth/callback"
+        assert "app_session" in login["cookies"]
+    finally:
+        await session.close()
+
+
+async def test_rejected_session_is_temporary_and_recorded(portal, monkeypatch):
+    monkeypatch.setattr("custom_components.powerquartier.api.SESSION_RETRY_DELAY_S", 0)
+    client, session = await _client(portal)
+    try:
+        await client.async_get_profiles()
+        portal.reject_pages = True
+        with pytest.raises(PowerquartierSessionError) as err:
+            await client.async_get_tariff_and_ampel()
+        assert not isinstance(err.value, PowerquartierAuthError)  # no reauth
+        d = client.diagnostics
+        assert d["session_rejections"] == 2
+        rej = d["last_rejection"]
+        assert rej["hops"][-1]["path"] == "/de-AT/auth/signin"
+        assert "ory_kratos_session" in rej["cookies"]
+        text = repr(d)
+        assert EMAIL not in text and PASSWORD not in text
+        # The portal recovers: the next call works again and counts as recovered.
+        portal.reject_pages = False
+        await client.async_get_tariff_and_ampel()
+    finally:
+        await session.close()
+
+
+async def test_bounce_once_then_ok_counts_recovery(portal):
+    client, session = await _client(portal)
+    try:
+        await client.async_get_profiles()
+        portal.expire_next = True  # session expired: one re-login fixes it
+        await client.async_get_tariff_and_ampel()
+        assert client.diagnostics["session_rejections"] == 0
+    finally:
+        await session.close()
+
+
+async def test_browser_like_user_agent(portal):
+    """A portal that bounces non-browser clients still works."""
+    portal.reject_bots = True
+    client, session = await _client(portal)
+    try:
+        assert await client.async_get_profiles()
+        await client.async_get_tariff_and_ampel()
+    finally:
+        await session.close()

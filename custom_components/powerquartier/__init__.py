@@ -96,7 +96,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 def make_client(hass: HomeAssistant, email: str, password: str) -> PowerquartierClient:
     jar = aiohttp.CookieJar()
     session = async_create_clientsession(
-        hass, cookie_jar=jar, timeout=aiohttp.ClientTimeout(total=60)
+        hass,
+        cookie_jar=jar,
+        timeout=aiohttp.ClientTimeout(total=60),
     )
     return PowerquartierClient(session, jar, email, password)
 
@@ -140,6 +142,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: PowerquartierConfigEntry) -> bool:
     client = make_client(hass, entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
+    # Kept outside runtime_data so diagnostics also work while setup is retried.
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = client
     profiles = [
         Profile(account_id=p["account_id"], name=p["name"])
         for p in entry.data[CONF_PROFILES]
@@ -234,4 +238,7 @@ async def _reload_on_update(hass: HomeAssistant, entry: PowerquartierConfigEntry
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: PowerquartierConfigEntry) -> bool:
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if ok:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    return ok

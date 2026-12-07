@@ -26,7 +26,15 @@ DEFAULT_BASE_URL = "https://burgenland.powerquartier.at"
 LOCALE = "de-AT"
 PROFILE_COOKIE = "exnaton.selectedAccountId"
 TIMEOUT = aiohttp.ClientTimeout(total=60)
+# The portal's middleware looks at the User-Agent (it derives a viewport from
+# it). Send a browser-like one that still names this integration instead of
+# aiohttp's default, which bot filters commonly reject.
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/130.0 Safari/537.36 HomeAssistant-Powerquartier"
+)
 RETRY_DELAYS_S = (2, 5, 15)  # transient errors: up to 3 retries per request
+SESSION_RETRY_DELAY_S = 5  # pause before the last login when the portal rejects a fresh session
 
 # Series aspects on the "Deine Daten" page and the statistic suffix used for them.
 ASPECT_SUFFIX = {
@@ -50,7 +58,20 @@ class PowerquartierError(Exception):
 
 
 class PowerquartierAuthError(PowerquartierError):
-    """Login failed or session rejected."""
+    """The portal rejected the credentials (wrong e-mail or password)."""
+
+
+class PowerquartierCredentialsError(PowerquartierAuthError):
+    """The login form answered 400/401/403: the stored credentials are wrong."""
+
+
+class PowerquartierSessionError(PowerquartierError):
+    """The login was accepted, but the portal does not honour the session.
+
+    Not an authentication error: the credentials work, so asking the user to
+    re-enter them does not help. Treated as a temporary portal problem and
+    retried; the client's ``diagnostics`` tell what the portal did.
+    """
 
 
 class PowerquartierParseError(PowerquartierError):
@@ -354,6 +375,17 @@ def _iso_param(dt: datetime) -> str:
     return quote(json.dumps(s))
 
 
+def _hop(resp: aiohttp.ClientResponse) -> dict[str, Any]:
+    """One request of a redirect chain for diagnostics: path, status and the
+    routing headers the portal sets (paths only, no query strings)."""
+    hop: dict[str, Any] = {"status": resp.status, "path": resp.url.path}
+    for name in ("location", "x-middleware-rewrite", "x-exnaton-pathname"):
+        value = resp.headers.get(name)
+        if value:
+            hop[name] = URL(value).path
+    return hop
+
+
 class PowerquartierClient:
     """Session-holding client. One instance per config entry."""
 
@@ -375,6 +407,17 @@ class PowerquartierClient:
         self._lock = asyncio.Lock()
         self._logged_in = False
         self._selected: Profile | None = None
+        self._last_hops: list[dict[str, Any]] | None = None
+        # What the portal did on the last logins and session rejections. Holds
+        # paths, status codes and cookie *names* only - never values, query
+        # strings, e-mail addresses or profile ids.
+        self.diagnostics: dict[str, Any] = {
+            "logins": 0,
+            "session_rejections": 0,
+            "recoveries": 0,
+            "last_login": None,
+            "last_rejection": None,
+        }
 
     async def _sess(self) -> aiohttp.ClientSession:
         return self._session
@@ -388,7 +431,7 @@ class PowerquartierClient:
         self._selected = None
         async with sess.get(
             self._base / "self-service/login/browser",
-            headers={"Accept": "application/json"},
+            headers={"Accept": "application/json", "User-Agent": USER_AGENT},
         ) as resp:
             if resp.status >= 400:
                 raise PowerquartierError(f"Login flow init failed: HTTP {resp.status}")
@@ -423,35 +466,87 @@ class PowerquartierClient:
         if csrf:
             body["csrf_token"] = csrf
         async with sess.post(
-            action, json=body, headers={"Accept": "application/json"}
+            action, json=body, headers={"Accept": "application/json", "User-Agent": USER_AGENT}
         ) as resp:
             status = resp.status
             data = await resp.json(content_type=None)
+        if not isinstance(data, dict):
+            data = {}
+        diag: dict[str, Any] = {
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "status": status,
+        }
+        self.diagnostics["logins"] += 1
+        self.diagnostics["last_login"] = diag
         if status in (400, 401, 403):
             msgs = [
                 m.get("text")
                 for m in ((data.get("ui") or {}).get("messages") or [])
                 if isinstance(m, dict)
             ]
-            raise PowerquartierAuthError("; ".join(filter(None, msgs)) or "Login rejected")
+            diag["result"] = "credentials rejected"
+            raise PowerquartierCredentialsError(
+                "; ".join(filter(None, msgs)) or "Login rejected"
+            )
         if status not in (200, 422):  # 422 = browser redirect requested; session is set
+            diag["result"] = "failed"
             raise PowerquartierError(f"Login failed: HTTP {status}")
-        if not await self._whoami():
-            raise PowerquartierAuthError("Login did not produce a session")
+        # Kratos tells a browser where to go next (422 redirect_browser_to, or
+        # continue_with on 200). The web app may set its own cookies there, so
+        # follow it like the browser does - only on the portal's own host.
+        diag["next"] = await self._follow_login_redirect(data)
+        who = await self._whoami()
+        diag["whoami"] = who
+        diag["cookies"] = self._cookie_names()
+        if not who.get("active"):
+            diag["result"] = "no session"
+            raise PowerquartierSessionError("Login did not produce a session")
+        diag["result"] = "ok"
         self._logged_in = True
 
-    async def _whoami(self) -> bool:
+    def _cookie_names(self) -> list[str]:
+        return sorted({c.key for c in self._jar})
+
+    async def _follow_login_redirect(self, data: dict[str, Any]) -> list[dict[str, Any]] | None:
+        target = data.get("redirect_browser_to")
+        for item in data.get("continue_with") or []:
+            if isinstance(item, dict) and not target:
+                target = item.get("redirect_browser_to")
+        if not target:
+            return None
+        url = URL(target)
+        if not url.is_absolute():
+            url = self._base.join(url)
+        if url.host != self._base.host:
+            return [{"skipped": "other host"}]
+        sess = await self._sess()
+        async with sess.get(url, headers={"User-Agent": USER_AGENT}) as resp:
+            await resp.read()
+            return [_hop(h) for h in [*resp.history, resp]]
+
+    async def _whoami(self) -> dict[str, Any]:
+        """Session state as the portal sees it (no personal fields kept)."""
         sess = await self._sess()
         async with sess.get(
-            self._base / "sessions/whoami", headers={"Accept": "application/json"}
+            self._base / "sessions/whoami", headers={"Accept": "application/json", "User-Agent": USER_AGENT}
         ) as resp:
-            if resp.status != 200:
-                return False
-            data = await resp.json(content_type=None)
-            return bool(data.get("active"))
+            out: dict[str, Any] = {"status": resp.status, "active": False}
+            try:
+                data = await resp.json(content_type=None)
+            except (aiohttp.ContentTypeError, ValueError):
+                return out
+            if not isinstance(data, dict):
+                return out
+            if resp.status == 200:
+                out["active"] = bool(data.get("active"))
+                out["aal"] = data.get("authenticator_assurance_level")
+            else:
+                err = data.get("error") or {}
+                out["error"] = err.get("id") or err.get("reason") or err.get("code")
+            return out
 
     async def _ensure_login(self) -> None:
-        if not self._logged_in or not await self._whoami():
+        if not self._logged_in or not (await self._whoami()).get("active"):
             await self.login()
 
     # ---- page fetch -------------------------------------------------------
@@ -464,10 +559,11 @@ class PowerquartierClient:
         for attempt in range(len(delays) + 1):
             try:
                 async with sess.get(
-                    str(self._base) + path_query, headers={"RSC": "1"}
+                    str(self._base) + path_query, headers={"RSC": "1", "User-Agent": USER_AGENT}
                 ) as resp:
                     text = await resp.text()
                     if resp.status < 500 or attempt == len(delays):
+                        self._last_hops = [_hop(h) for h in [*resp.history, resp]]
                         return resp, resp.url.path, text
                     reason = f"HTTP {resp.status}"
             except (aiohttp.ClientError, TimeoutError) as err:
@@ -482,9 +578,16 @@ class PowerquartierClient:
         raise PowerquartierError("unreachable")
 
     async def _rsc(self, path_query: str) -> str:
-        """GET a page as RSC payload; re-login once if bounced to sign-in."""
+        """GET a page as RSC payload; log in again if bounced to sign-in.
+
+        A bounce right after a fresh login means the portal does not accept
+        the new session. One more login after a short pause is tried; if that
+        is bounced as well, the details go to ``diagnostics`` and the log and
+        a PowerquartierSessionError (a temporary error, not a reauth) is raised.
+        """
         sess = await self._sess()
-        for attempt in range(2):
+        attempts = 3
+        for attempt in range(attempts):
             # Redirects are followed (the portal adds ?_rsc=... to RSC
             # requests); where we end up tells what happened.
             resp, final_path, text = await self._get_with_retry(sess, path_query)
@@ -501,7 +604,11 @@ class PowerquartierClient:
             ):
                 raise PowerquartierProfileRequired(final_path)
             if resp.status == 401 or bounced:
-                if attempt == 0:
+                if attempt > 0:
+                    self._record_rejection(requested_path, resp.status, attempt)
+                if attempt < attempts - 1:
+                    if attempt > 0:
+                        await asyncio.sleep(SESSION_RETRY_DELAY_S)
                     keep = self._selected
                     self._logged_in = False
                     await self.login()
@@ -511,11 +618,33 @@ class PowerquartierClient:
                         )
                         self._selected = keep
                     continue
-                raise PowerquartierAuthError("Session rejected by portal")
+                last = self.diagnostics["last_rejection"] or {}
+                _LOGGER.warning(
+                    "Powerquartier: portal rejects fresh sessions (%s). Login: %s. "
+                    "Page request: %s. Cookies: %s",
+                    requested_path,
+                    {k: v for k, v in (self.diagnostics["last_login"] or {}).items() if k != "cookies"},
+                    last.get("hops"),
+                    last.get("cookies"),
+                )
+                raise PowerquartierSessionError("Session rejected by portal")
+            if attempt > 0:
+                self.diagnostics["recoveries"] += 1
             if resp.status >= 400:
                 raise PowerquartierError(f"HTTP {resp.status} for {path_query}")
             return text
         raise PowerquartierError("unreachable")
+
+    def _record_rejection(self, path: str, status: int, attempt: int) -> None:
+        self.diagnostics["session_rejections"] += 1
+        self.diagnostics["last_rejection"] = {
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "page": path,
+            "status": status,
+            "attempt": attempt,
+            "hops": self._last_hops,
+            "cookies": self._cookie_names(),
+        }
 
     # ---- public API -------------------------------------------------------
 

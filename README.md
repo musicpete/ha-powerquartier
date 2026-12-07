@@ -208,6 +208,9 @@ Report security issues as described in [SECURITY.md](SECURITY.md).
 
 - **Login:** Ory Kratos browser flow (`/self-service/login/browser` → POST with
   CSRF token); session cookie in a private cookie jar; re-login on expiry.
+  A wrong password asks for re-authentication. A session the portal rejects
+  right after a successful login is a temporary error and retried; see the
+  Stromampel attribute `anmeldung` and the integration diagnostics.
 - **Profiles:** read from the profile-selection page or the account page;
   switching uses the `exnaton.selectedAccountId` cookie and is verified via
   `isSelected` before any data is read.

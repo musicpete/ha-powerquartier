@@ -88,10 +88,11 @@ class AmpelSensor(_Base):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = AMPEL_STATES
     _attr_icon = "mdi:traffic-light"
-    _unrecorded_attributes = frozenset({"forecast"})
+    _unrecorded_attributes = frozenset({"forecast", "anmeldung"})
 
     def __init__(self, coordinator, entry, device) -> None:
         super().__init__(coordinator, entry, device, "stromampel")
+        self._entry = entry
 
     @property
     def native_value(self) -> str | None:
@@ -108,7 +109,9 @@ class AmpelSensor(_Base):
             if next_24h
             else None
         )
+        diag = self._login_health()
         return {
+            "anmeldung": diag,
             "anteil_gemeinschaft_naechste_24h_pct": share,
             "prognose_bis": (
                 dt_util.as_local(upcoming[-1].start + SLOT).isoformat() if upcoming else None
@@ -125,6 +128,18 @@ class AmpelSensor(_Base):
                 }
                 for s in upcoming
             ],
+        }
+
+
+    def _login_health(self) -> dict[str, Any]:
+        """Login health in short form; details in the integration diagnostics."""
+        d = self._entry.runtime_data.client.diagnostics
+        last = d.get("last_rejection") or {}
+        return {
+            "anmeldungen": d.get("logins"),
+            "abgewiesene_sitzungen": d.get("session_rejections"),
+            "erholt": d.get("recoveries"),
+            "zuletzt_abgewiesen": last.get("time"),
         }
 
 

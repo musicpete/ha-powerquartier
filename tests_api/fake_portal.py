@@ -83,7 +83,12 @@ class FakePortal:
         r.add_get("/de-AT/auth/signin", self.signin)
         r.add_get("/de-AT/analyse/you", self.analyse)
         r.add_get("/de-AT", self.overview)
+        r.add_get("/de-AT/auth/callback", self.callback)
         self.base = ""
+        # Portal changes the client must survive:
+        self.reject_pages = False  # pages bounce every session to sign-in
+        self.require_app_cookie = False  # login answers 422 + redirect that sets an app cookie
+        self.reject_bots = False  # pages bounce requests whose User-Agent is not browser-like
         self.action_override: str | None = None
         self.sessions: set[str] = set()
         self.day_requests: list[tuple[str, datetime, datetime]] = []
@@ -136,15 +141,36 @@ class FakePortal:
             )
         sid = f"s{len(self.sessions) + 1}"
         self.sessions.add(sid)
-        resp = web.json_response({"session": {"active": True}})
+        if self.require_app_cookie:
+            resp = web.json_response(
+                {"error": {"id": "browser_location_change_required"},
+                 "redirect_browser_to": f"{self.base}/de-AT/auth/callback"},
+                status=422,
+            )
+        else:
+            resp = web.json_response({"session": {"active": True}})
         resp.set_cookie("ory_kratos_session", sid)
+        return resp
+
+    async def callback(self, request: web.Request) -> web.Response:
+        resp = web.Response(status=303, headers={"Location": "/de-AT/auth/select"})
+        if request.cookies.get("ory_kratos_session") in self.sessions:
+            resp.set_cookie("app_session", "ok")
         return resp
 
     def _authed(self, request: web.Request) -> bool:
         if self.expire_next:
             self.expire_next = False
             self.sessions.clear()
-        return request.cookies.get("ory_kratos_session") in self.sessions
+        ok = request.cookies.get("ory_kratos_session") in self.sessions
+        if ok and request.path != "/sessions/whoami":
+            if self.reject_pages:
+                return False
+            if self.reject_bots and not request.headers.get("User-Agent", "").startswith("Mozilla/"):
+                return False
+            if self.require_app_cookie and request.cookies.get("app_session") != "ok":
+                return False
+        return ok
 
     async def whoami(self, request: web.Request) -> web.Response:
         if not self._authed(request):
